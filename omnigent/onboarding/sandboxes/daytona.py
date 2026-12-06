@@ -692,6 +692,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         handle = self._resolve(sandbox_id, refresh=bool(self._auto_stop_minutes))
         import daytona
 
+        self.last_keep_alive_failure = None
         if self._auto_stop_minutes:
             try:
                 handle.refresh_activity()
@@ -701,6 +702,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 if interval is not None and 0 < interval < floor:
                     handle.set_autostop_interval(floor)
             except daytona.DaytonaError as exc:
+                self.last_keep_alive_failure = str(exc)
                 ui.console.print(
                     f"  → warning: could not keep sandbox '{sandbox_id}' alive ({exc}); "
                     "the sandbox may stop before the next keepalive.",
@@ -712,6 +714,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         try:
             handle.set_autostop_interval(_AUTO_STOP_DISABLED)
         except daytona.DaytonaError as exc:
+            self.last_keep_alive_failure = str(exc)
             ui.console.print(
                 f"  → warning: could not disable idle auto-stop on "
                 f"'{sandbox_id}' ({exc}); the sandbox may stop after "

@@ -19,11 +19,23 @@ from omnigent.server import managed_host_keepalive
 from tests.budgets import budget
 
 
+@pytest.fixture(autouse=True)
+def _reset_failure_streaks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the module-level failure streaks from leaking between tests."""
+    monkeypatch.setattr(managed_host_keepalive, "_failure_streak", {})
+
+
 class _Launcher:
-    def __init__(self, raises: BaseException | None = None, returns: object = None) -> None:
+    def __init__(
+        self,
+        raises: BaseException | None = None,
+        returns: object = None,
+        failure: str | None = None,
+    ) -> None:
         self.calls: list[str] = []
         self._raises = raises
         self._returns = returns
+        self.last_keep_alive_failure = failure
 
     def keep_alive(self, sandbox_id: str) -> object:
         self.calls.append(sandbox_id)
@@ -296,6 +308,54 @@ def test_soft_failed_keepalive_suppresses_the_success_info(
         managed_host_keepalive._keep_alive_for_runner("r1")
     assert launcher.calls == ["sbx1"]  # attempted
     assert not any("kept managed sandbox" in r.getMessage() for r in caplog.records)
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "sbx1" in warning.getMessage()
+    assert "agent_sandbox" in warning.getMessage()
+    # No reason recorded: say so rather than invent one.
+    assert "provider did not report a reason" in warning.getMessage()
+
+
+def test_failed_keepalive_warning_names_the_providers_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    The server-layer WARNING carries the provider's recorded reason, because the
+    provider's own logger does not surface in a default server log.
+    """
+    launcher = _Launcher(returns=False, failure="HTTP 503 Service Unavailable")
+    _wire(
+        monkeypatch,
+        launcher=launcher,
+        host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="agent_sandbox"),
+    )
+    with caplog.at_level(logging.INFO, logger="omnigent.server.managed_host_keepalive"):
+        managed_host_keepalive._keep_alive_for_runner("r1")
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    message = warning.getMessage()
+    assert "sbx1" in message
+    assert "agent_sandbox" in message
+    assert "HTTP 503 Service Unavailable" in message
+    assert not any("kept managed sandbox" in r.getMessage() for r in caplog.records)
+
+
+def test_confirmed_keepalive_logs_no_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A confirmed (True) or fire-and-forget (None) refresh never warns."""
+    for returned in (True, None):
+        caplog.clear()
+        launcher = _Launcher(returns=returned, failure="stale reason from an earlier call")
+        _wire(
+            monkeypatch,
+            launcher=launcher,
+            host=SimpleNamespace(
+                user_id="alice", sandbox_id="sbx1", sandbox_provider="agent_sandbox"
+            ),
+        )
+        with caplog.at_level(logging.INFO, logger="omnigent.server.managed_host_keepalive"):
+            managed_host_keepalive._keep_alive_for_runner("r1")
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("kept managed sandbox sbx1 alive" in r.getMessage() for r in caplog.records)
 
 
 def test_keepalive_interval_caches_the_runners_provider(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -490,3 +550,110 @@ async def test_keepalive_loop_refreshes_on_reports_and_keeps_its_schedule(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert managed_host_keepalive._reports == {}, "the loop releases its report"
+
+
+def _failing_host() -> SimpleNamespace:
+    return SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="agent_sandbox")
+
+
+def _keepalive_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "omnigent.server.managed_host_keepalive"]
+
+
+def test_repeated_failures_warn_first_then_periodically(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Warnings are sampled across repeated failures."""
+    launcher = _Launcher(returns=False, failure="HTTP 503 Service Unavailable")
+    _wire(monkeypatch, launcher=launcher, host=_failing_host())
+    every = managed_host_keepalive._FAILURE_WARN_EVERY
+    with caplog.at_level(logging.DEBUG, logger="omnigent.server.managed_host_keepalive"):
+        for _ in range(every):
+            managed_host_keepalive._keep_alive_for_runner("r1")
+    records = _keepalive_records(caplog)
+    levels = [r.levelno for r in records]
+    assert len(records) == every
+    assert levels[0] == logging.WARNING
+    assert all(level == logging.DEBUG for level in levels[1:-1])
+    assert levels[-1] == logging.WARNING
+    assert "1 consecutive failure)" in records[0].getMessage()
+    assert f"{every} consecutive failures" in records[-1].getMessage()
+
+
+def test_recovery_after_failures_is_logged_once_and_resets_the_streak(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The first success after failures says so, then the next failure warns afresh."""
+    launcher = _Launcher(returns=False, failure="HTTP 503 Service Unavailable")
+    _wire(monkeypatch, launcher=launcher, host=_failing_host())
+    managed_host_keepalive._keep_alive_for_runner("r1")
+    managed_host_keepalive._keep_alive_for_runner("r1")
+    launcher._returns = True
+    with caplog.at_level(logging.INFO, logger="omnigent.server.managed_host_keepalive"):
+        managed_host_keepalive._keep_alive_for_runner("r1")
+    messages = [r.getMessage() for r in _keepalive_records(caplog)]
+    assert any("recovered after 2 failed attempts" in m for m in messages)
+    assert any("kept managed sandbox sbx1 alive" in m for m in messages)
+    assert ("agent_sandbox", "sbx1") not in managed_host_keepalive._failure_streak
+
+    launcher._returns = False
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="omnigent.server.managed_host_keepalive"):
+        managed_host_keepalive._keep_alive_for_runner("r1")
+    (warning,) = [r for r in _keepalive_records(caplog) if r.levelno == logging.WARNING]
+    assert "1 consecutive failure)" in warning.getMessage()
+
+
+def test_failure_streaks_are_tracked_per_provider_and_sandbox() -> None:
+    """Same IDs across providers and different sandbox IDs stay independent."""
+    launcher = _Launcher(failure="boom")
+    log = managed_host_keepalive._log_keepalive_outcome
+    log("sbx1", "agent_sandbox", launcher, False)
+    log("sbx1", "agent_sandbox", launcher, False)
+    log("sbx2", "agent_sandbox", launcher, False)
+    log("sbx1", "databricks", launcher, False)
+    assert managed_host_keepalive._failure_streak == {
+        ("agent_sandbox", "sbx1"): 2,
+        ("agent_sandbox", "sbx2"): 1,
+        ("databricks", "sbx1"): 1,
+    }
+    log("sbx1", "agent_sandbox", launcher, True)
+    assert managed_host_keepalive._failure_streak == {
+        ("agent_sandbox", "sbx2"): 1,
+        ("databricks", "sbx1"): 1,
+    }
+
+
+def test_failure_streak_map_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sandboxes that stop being refreshed must not grow the map without limit."""
+    monkeypatch.setattr(managed_host_keepalive, "_THROTTLE_MAX_ENTRIES", 2)
+    launcher = _Launcher(failure="boom")
+    for sandbox_id in ("sbx1", "sbx2", "sbx3"):
+        managed_host_keepalive._log_keepalive_outcome(sandbox_id, "agent_sandbox", launcher, False)
+    assert list(managed_host_keepalive._failure_streak) == [
+        ("agent_sandbox", "sbx2"),
+        ("agent_sandbox", "sbx3"),
+    ]
+
+
+def test_failure_reason_is_one_line_and_truncated() -> None:
+    """A verbose or multi-line provider error cannot flood or split a log line."""
+    multiline = _Launcher(failure="first line\n  second   line\n")
+    assert managed_host_keepalive._failure_reason(multiline) == "first line second line"
+    verbose = _Launcher(failure="x" * 1000)
+    reason = managed_host_keepalive._failure_reason(verbose)
+    assert len(reason) == managed_host_keepalive._MAX_REASON_CHARS
+    assert reason.endswith("…")
+
+
+def test_gone_sandbox_reason_is_reported_without_claiming_reclamation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A gone sandbox is reported as such without claiming reclamation."""
+    launcher = _Launcher(returns=False, failure="sandbox no longer exists (HTTP 404)")
+    _wire(monkeypatch, launcher=launcher, host=_failing_host())
+    with caplog.at_level(logging.INFO, logger="omnigent.server.managed_host_keepalive"):
+        managed_host_keepalive._keep_alive_for_runner("r1")
+    (warning,) = [r for r in _keepalive_records(caplog) if r.levelno == logging.WARNING]
+    assert "sandbox no longer exists (HTTP 404)" in warning.getMessage()
+    assert "reclaimed" not in warning.getMessage()

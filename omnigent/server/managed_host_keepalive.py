@@ -74,6 +74,17 @@ _executor: ThreadPoolExecutor | None = None
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by runner_id
 _last_kept: dict[str, float] = {}
 
+# (provider, sandbox_id) -> consecutive failed keep_alive attempts since success.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by provider and sandbox_id
+_failure_streak: dict[tuple[str, str], int] = {}
+_failure_streak_lock = threading.Lock()
+
+# Repeat warnings for an ongoing outage without logging every refresh.
+_FAILURE_WARN_EVERY = 5
+
+# Bound provider error text in a log line.
+_MAX_REASON_CHARS = 200
+
 # Runners with work queued or running on the executor. The throttle alone bounds
 # the queue only while calls finish inside the interval; this also keeps a stalled
 # provider from stacking a second job for the same runner behind the first.
@@ -282,6 +293,57 @@ def _prune_throttle(now: float) -> None:
         _runner_interval_s.pop(runner_id, None)
 
 
+def _failure_reason(launcher: object) -> str:
+    """Return a bounded, one-line reason for a failed keepalive."""
+    reason = getattr(launcher, "last_keep_alive_failure", None)
+    if isinstance(reason, str) and reason.strip():
+        one_line = " ".join(reason.split())
+        if len(one_line) > _MAX_REASON_CHARS:
+            return one_line[: _MAX_REASON_CHARS - 1] + "…"
+        return one_line
+    return "provider did not report a reason"
+
+
+def _log_keepalive_outcome(
+    sandbox_id: str, provider: str, launcher: object, extended: bool | None
+) -> None:
+    """Log one keepalive outcome from the server layer."""
+    streak_key = (provider, sandbox_id)
+    with _failure_streak_lock:
+        if extended is False:
+            streak = _failure_streak.pop(streak_key, 0) + 1
+            _failure_streak[streak_key] = streak
+            while len(_failure_streak) > _THROTTLE_MAX_ENTRIES:
+                _failure_streak.pop(next(iter(_failure_streak)))
+            recovered_after = 0
+        else:
+            streak = 0
+            recovered_after = _failure_streak.pop(streak_key, 0)
+    if extended is False:
+        level = (
+            logging.WARNING if streak == 1 or streak % _FAILURE_WARN_EVERY == 0 else logging.DEBUG
+        )
+        _logger.log(
+            level,
+            "could not extend managed sandbox %s (provider %s): %s (%d consecutive failure%s)",
+            sandbox_id,
+            provider,
+            _failure_reason(launcher),
+            streak,
+            "" if streak == 1 else "s",
+        )
+        return
+    if recovered_after:
+        _logger.info(
+            "managed sandbox %s (provider %s) keepalive recovered after %d failed attempt%s",
+            sandbox_id,
+            provider,
+            recovered_after,
+            "" if recovered_after == 1 else "s",
+        )
+    _logger.info("kept managed sandbox %s alive (provider %s)", sandbox_id, provider)
+
+
 def _keep_alive_for_runner(runner_id: str) -> None:
     """Resolve *runner_id* to its managed sandbox and extend it. Never raises."""
     try:
@@ -329,18 +391,12 @@ def _keep_alive_for_runner(runner_id: str) -> None:
 
                 launcher = build_owner_launcher(config, deployment, host.user_id)
                 extended = launcher.keep_alive(host.sandbox_id)
-                # INFO from the server layer so the keepalive is visible in the
+                # Logged from the server layer so the outcome is visible in the
                 # server log (onboarding-layer loggers do not surface there); the
                 # provider logs the new deadline at debug. A provider returns
-                # False when it attempted but could not confirm the extension (and
-                # logged its own warning); skip the success line so the log is not
-                # self-contradictory.
-                if extended is not False:
-                    _logger.info(
-                        "kept managed sandbox %s alive (provider %s)",
-                        host.sandbox_id,
-                        host.sandbox_provider,
-                    )
+                # False when it attempted but could not confirm the extension
+                # (including a sandbox that no longer exists).
+                _log_keepalive_outcome(host.sandbox_id, host.sandbox_provider, launcher, extended)
             except SandboxCapabilityError:
                 # Provider cannot extend a sandbox (e.g. kubernetes): today's
                 # behaviour, nothing to log every 10 minutes.

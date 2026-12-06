@@ -839,6 +839,17 @@ def test_keepalive_updates_only_sandbox_deadline(harness: _Harness) -> None:
     assert "lifecycle" not in patch.args[5]["spec"]
 
 
+def test_keepalive_records_why_the_deadline_patch_failed(harness: _Harness) -> None:
+    harness.custom.patch_namespaced_custom_object.side_effect = _ApiError(503)
+    assert harness.launcher.keep_alive(_HANDLE.encode()) is False
+    assert harness.launcher.last_keep_alive_failure
+    assert "API failed" in harness.launcher.last_keep_alive_failure
+    # A later success clears the stale reason.
+    harness.custom.patch_namespaced_custom_object.side_effect = None
+    assert harness.launcher.keep_alive(_HANDLE.encode()) is True
+    assert harness.launcher.last_keep_alive_failure is None
+
+
 def test_legacy_handles_delegate_even_when_pool_is_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -517,6 +517,11 @@ class SandboxLifecycle(ABC):
     can_resume: ClassVar[bool] = False
     supports_managed_launch: ClassVar[bool] = True
 
+    # Short reason from the most recent failed keep_alive call. Per-instance
+    # state: reliable when each refresh gets its own launcher, as with the
+    # server's default factory.
+    last_keep_alive_failure: str | None = None
+
     @property
     def capabilities(self) -> _sandbox_types.SandboxCapabilities:
         """
@@ -616,9 +621,10 @@ class SandboxLifecycle(ABC):
         so long agent runs don't lose their host. Soft-fail:
         implementations should warn rather than raise when the provider
         rejects the setting. Return ``False`` when an extension was attempted
-        but could not be confirmed (a soft failure the provider already logged),
-        so the managed keepalive loop can skip its success line; ``None`` or
-        ``True`` otherwise.
+        but could not be confirmed; ``None`` or ``True`` otherwise. On ``False``
+        set :attr:`last_keep_alive_failure` to a short reason: the managed
+        keepalive loop logs it from the server layer (provider loggers do not
+        surface in the server log), so a provider need not log it as well.
 
         Called BOTH once after a CLI bootstrap provision AND periodically
         by the managed path while the sandbox's runner does work, and for the

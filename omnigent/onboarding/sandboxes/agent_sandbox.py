@@ -461,14 +461,13 @@ class AgentSandboxLauncher(KubernetesSandboxLauncher):
 
         Idempotent and cheap by design, a single-field JSON merge patch, so
         the server can call it on every runner-tunnel refresh. Soft-fails: a
-        patch that does not land only shortens the sandbox's remaining life, so
-        it is logged rather than raised, and a genuinely gone sandbox (404) is
-        not an error at all.
+        patch that does not land only shortens the sandbox's remaining life.
+        A gone sandbox (404) is silent here and recorded for the server log.
 
         :param sandbox_id: The ``Sandbox`` to extend.
         :returns: ``True`` when the patch landed, ``False`` when it was attempted
-            but not confirmed (soft failure, or a gone 404) so the server loop
-            skips its success log.
+            but not confirmed (soft failure, or a gone 404); the reason is in
+            :attr:`last_keep_alive_failure` and the server loop logs it.
         """
         _ensure_sdk()
         from kubernetes.client.rest import ApiException
@@ -477,6 +476,7 @@ class AgentSandboxLauncher(KubernetesSandboxLauncher):
         namespace = self._resolve_namespace()
         window_s = resolve_shutdown_window_s()
         shutdown_time = _shutdown_time(window_s)
+        self.last_keep_alive_failure = None
         try:
             self._load_custom().patch_namespaced_custom_object(
                 API_GROUP,
@@ -488,20 +488,24 @@ class AgentSandboxLauncher(KubernetesSandboxLauncher):
                 _request_timeout=_POD_READY_REQUEST_TIMEOUT_S,
             )
         except ApiException as exc:
-            if getattr(exc, "status", None) != 404:
+            if getattr(exc, "status", None) == 404:
+                self.last_keep_alive_failure = "sandbox no longer exists (HTTP 404)"
+            else:
+                self.last_keep_alive_failure = _api_reason(exc)
                 _logger.warning(
                     "could not extend agent-sandbox '%s' to %s: %s",
                     sandbox_id,
                     shutdown_time,
-                    _api_reason(exc),
+                    self.last_keep_alive_failure,
                 )
             return False
         except HTTPError as exc:
+            self.last_keep_alive_failure = _api_reason(exc)
             _logger.warning(
                 "could not extend agent-sandbox '%s' to %s: %s",
                 sandbox_id,
                 shutdown_time,
-                _api_reason(exc),
+                self.last_keep_alive_failure,
             )
             return False
         else:

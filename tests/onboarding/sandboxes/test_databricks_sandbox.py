@@ -323,7 +323,11 @@ def test_keep_alive_soft_fails_when_the_bearer_write_fails() -> None:
     api.exec_results = [
         {"status": "EXECUTE_COMMAND_STATUS_COMPLETED", "exit_code": 1, "stderr": "disk full"}
     ]
-    assert _launcher(api, proxy_bearer=True).keep_alive("sb-1") is False
+    launcher = _launcher(api, proxy_bearer=True)
+    assert launcher.keep_alive("sb-1") is False
+    # The cause is recorded so the server log can name it.
+    assert launcher.last_keep_alive_failure
+    assert "disk full" in launcher.last_keep_alive_failure
 
 
 def test_keep_alive_soft_fails_without_writing_when_no_bearer_can_be_minted() -> None:

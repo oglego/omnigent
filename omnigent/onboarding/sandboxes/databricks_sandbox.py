@@ -617,6 +617,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         would defeat the platform's idle stop once the session is idle.
         """
         states = _sandbox_sdk().SandboxState
+        self.last_keep_alive_failure = None
         try:
             if _state_of(self._get(sandbox_id)) != states.SANDBOX_STATE_RUNNING:
                 return None
@@ -625,6 +626,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             else:
                 self.run(sandbox_id, "true")
         except (click.ClickException, SandboxGoneError) as exc:
+            self.last_keep_alive_failure = str(exc)
             click.echo(f"  → warning: could not keep Databricks Sandbox {sandbox_id} alive: {exc}")
             return False
         return True

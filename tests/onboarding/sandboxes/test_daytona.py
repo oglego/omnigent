@@ -1129,6 +1129,7 @@ def test_keep_alive_soft_fails_on_provider_rejection(
 
     # Must not raise; False tells the managed keepalive loop the call failed.
     assert launcher.keep_alive(sandbox_id) is False
+    assert launcher.last_keep_alive_failure == "nope"
 
     # The warning names the failure so the user knows the idle-stop
     # risk exists; silence would hide it until the host vanished.
@@ -1179,6 +1180,7 @@ def test_auto_stop_keep_alive_soft_fails_on_refresh_rejection(
     fake_daytona.sandboxes[sandbox_id].refresh_activity_raises = _FakeDaytonaError("nope")
 
     assert launcher.keep_alive(sandbox_id) is False
+    assert launcher.last_keep_alive_failure == "nope"
     assert "could not keep sandbox" in capsys.readouterr().out
 
 

@@ -757,13 +757,17 @@ class AgentSandboxWarmPoolLauncher(AgentSandboxLauncher):
             return super().keep_alive(sandbox_id)
         _ensure_sdk()
         handle = WarmPoolHandle.parse(sandbox_id)
+        self.last_keep_alive_failure = None
         try:
             self._allocation(handle)
             self._patch_deadline(handle, boot=False)
             return True
         except Exception as exc:
+            self.last_keep_alive_failure = _api_reason(exc)
             _logger.warning(
-                "Could not extend warm Sandbox %s (%s)", handle.sandbox_name, _api_reason(exc)
+                "Could not extend warm Sandbox %s (%s)",
+                handle.sandbox_name,
+                self.last_keep_alive_failure,
             )
             return False
         finally:
